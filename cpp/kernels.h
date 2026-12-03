@@ -1,0 +1,27 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+struct level_gpu
+{
+    int n_cells = 0, nd = 0, ndofs = 0;
+    const std::int32_t* dofmap  = nullptr;  // (n_cells, nd)
+    const std::int32_t* clas    = nullptr;  // (n_cells)
+    const double*       coeffs  = nullptr;  // (n_cells, 12)
+    const double*       folded  = nullptr;  // (n_class, 12, nd, nd)
+    const double*       bc_mask = nullptr;  // (ndofs)
+};
+
+const void* device_copy(const void* host, std::size_t bytes);
+
+template <typename T>
+const T* to_device(const T* host, std::size_t n)
+{ return static_cast<const T*>(device_copy(host, n * sizeof(T))); }
+
+template <typename T>
+const T* to_device(const std::vector<T>& v) { return to_device(v.data(), v.size()); }
+
+void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stream);
+
+void test_matvec_kernel();

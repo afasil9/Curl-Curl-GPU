@@ -1,0 +1,56 @@
+#include <stdio.h>
+#include "kernels.h"
+
+// y = Ax
+__global__ void matvec_kernel(level_gpu L, double* x, double* y){
+    // Thread index
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    printf("Thread %d: blockIdx.x = %d, blockDim.x = %d, threadIdx.x = %d\n", i, blockIdx.x, blockDim.x, threadIdx.x);
+
+    // Perform matrix-vector multiplication for this thread per cell
+    // Total threads required = n_cells * number of dofs per cell
+
+    if (i < L.n_cells * L.nd) {
+        int cell = i / L.nd; // which cell
+        int dof = i % L.nd;  // which row in that cell
+        int p = L.clas[cell];
+
+        double sum = 0.0;
+        
+        // L.dofmap is a flat array of size (ncells * nd). Need to access the dofs for each cell
+        // such that dofs[0] starts at cell 0 and dofs[1] starts at cell 1 local dofs.
+        // Address of dofs should start at dof 0 of each cell.
+        const std::int32_t* dofs = L.dofmap + cell * L.nd;
+        // Each cell has 12 coefficients.
+        const double* coeffs = L.coeffs + cell * 12;
+
+        // folded = n_classes, 12, nd , nd -> 1D array. Folded[0] is class p row 0 col 1.
+        const double* folded = L.folded + p * 12 * L.nd * L.nd;
+
+        // Coeffs[k] * Tp R[k] Tp^t
+        // Skip classes are nd * nd. Skipping rows is rowidx * nd, col is j.
+        for (int k = 0; k < 12; ++k){
+            for (int j = 0; j < L.nd; ++j){
+                sum += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j] * x[dofs[j]];
+            }
+        }
+
+
+
+    }
+
+}
+
+void test_matvec_kernel()
+{
+    level_gpu L;
+    int n_cells = L.n_cells;
+    int nd = L.nd;
+    int n_threads = n_cells * nd;
+    int n_blocks = (n_threads + 255) / 256;
+    int threads_per_block = 256;
+
+    matvec_kernel<<<n_blocks, threads_per_block>>>(L, nullptr, nullptr); // 2 blocks × 4 threads = 8 threads
+    cudaDeviceSynchronize();                      // wait for the GPU so the prints appear
+}
