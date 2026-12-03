@@ -1,5 +1,18 @@
 #include <stdio.h>
 #include "kernels.h"
+#include <cstdlib>
+
+
+void checkcuda(cudaError_t result, const char* file, int line)
+{
+    if (result != cudaSuccess) {
+        fprintf(stderr, "CUDA Error: %s:%d: %s\n", file, line, cudaGetErrorString(result));
+        exit(EXIT_FAILURE);
+    }
+}
+
+#define CUDA_CHECK(call) checkcuda((call), __FILE__, __LINE__)
+
 
 // y = Ax
 __global__ void matvec_kernel(level_gpu L, double* x, double* y){
@@ -43,20 +56,14 @@ __global__ void matvec_kernel(level_gpu L, double* x, double* y){
 
 }
 
-
-
-
-
-
 const void* device_copy(const void* host, std::size_t bytes)
 {
     void* device;
-    cudaMalloc(&device, bytes);
+    CUDA_CHECK(cudaMalloc(&device, bytes));
     // Copy data from host to device
-    cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
     return device;
 }
-
 
 
 
@@ -69,6 +76,7 @@ void test_matvec_kernel()
     int n_blocks = (n_threads + 255) / 256;
     int threads_per_block = 256;
 
-    matvec_kernel<<<n_blocks, threads_per_block>>>(L, nullptr, nullptr); // 2 blocks × 4 threads = 8 threads
-    cudaDeviceSynchronize();                      // wait for the GPU so the prints appear
+    matvec_kernel<<<n_blocks, threads_per_block>>>(L, nullptr, nullptr);
+    CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
+    CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
 }
