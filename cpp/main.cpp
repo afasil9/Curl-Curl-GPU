@@ -26,7 +26,7 @@
 #include <dolfinx/fem/FunctionSpace.h> // FunctionSpace, dofmap
 #include <dolfinx/fem/functionspace_factory.h> // create_functionspace
 #include <dolfinx/fem/DirichletBC.h>   // locate_dofs_topological (boundary dofs)
-#include <dolfinx/fem/Expression.h>
+#include <dolfinx/fem/Expression.h>   // needed by assemble_* (DOLFINx's assembler.h doesn't include it)
 #include <dolfinx/mesh/utils.h>        // exterior_facet_indices
 #include <dolfinx/mesh/Mesh.h>
 #include <dolfinx/mesh/generation.h> // create_box (unit cube of tets)
