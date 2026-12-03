@@ -6,7 +6,7 @@ __global__ void matvec_kernel(level_gpu L, double* x, double* y){
     // Thread index
     int i = blockIdx.x * blockDim.x + threadIdx.x;
 
-    printf("Thread %d: blockIdx.x = %d, blockDim.x = %d, threadIdx.x = %d\n", i, blockIdx.x, blockDim.x, threadIdx.x);
+    // printf("Thread %d: blockIdx.x = %d, blockDim.x = %d, threadIdx.x = %d\n", i, blockIdx.x, blockDim.x, threadIdx.x);
 
     // Perform matrix-vector multiplication for this thread per cell
     // Total threads required = n_cells * number of dofs per cell
@@ -36,11 +36,29 @@ __global__ void matvec_kernel(level_gpu L, double* x, double* y){
             }
         }
 
-
+        // Sum calculates locally so we need to map it gloablly.
+        atomicAdd(&y[dofs[dof]], sum); // Use atomicAdd to avoid race conditions when multiple threads write to the same location
 
     }
 
 }
+
+
+
+
+
+
+const void* device_copy(const void* host, std::size_t bytes)
+{
+    void* device;
+    cudaMalloc(&device, bytes);
+    // Copy data from host to device
+    cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice);
+    return device;
+}
+
+
+
 
 void test_matvec_kernel()
 {
