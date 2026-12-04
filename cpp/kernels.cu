@@ -99,6 +99,14 @@ void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stre
     CUDA_CHECK(cudaGetLastError());
 }
 
+void free_level(const level_gpu& L){
+    CUDA_CHECK(cudaFree(const_cast<std::int32_t*>(L.dofmap)));
+    CUDA_CHECK(cudaFree(const_cast<std::int32_t*>(L.clas)));
+    CUDA_CHECK(cudaFree(const_cast<double*>(L.coeffs)));
+    CUDA_CHECK(cudaFree(const_cast<double*>(L.folded)));
+    CUDA_CHECK(cudaFree(const_cast<double*>(L.bc_mask)));
+}
+
 std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x){
     
     const double* d_x; //GPU copy of the input vector x (x is from the host)
