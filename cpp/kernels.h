@@ -24,4 +24,4 @@ const T* to_device(const std::vector<T>& v) { return to_device(v.data(), v.size(
 
 void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stream);
 
-void test_matvec_kernel();
+std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x);

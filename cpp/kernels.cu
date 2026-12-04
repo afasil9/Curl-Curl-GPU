@@ -15,7 +15,7 @@ void checkcuda(cudaError_t result, const char* file, int line)
 
 
 // y = Ax
-__global__ void matvec_kernel(level_gpu L, double* x, double* y){
+__global__ void matvec_kernel(level_gpu L, const double* x, double* y){
     // Thread index
     int i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -65,18 +65,36 @@ const void* device_copy(const void* host, std::size_t bytes)
     return device;
 }
 
+std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x){
+    
+    const double* d_x; //GPU copy of the input vector x (x is from the host)
 
+    d_x = to_device(x.data(), x.size()); // Copy input vector x to device
 
-void test_matvec_kernel()
-{
-    level_gpu L;
+    double* d_y; // Create a pointer to hold GPU copy of y
+    // Allocate memory for output y
+    CUDA_CHECK(cudaMalloc(&d_y, sizeof(double) * L.ndofs));
+
+    // Assign 0s to d_y
+    CUDA_CHECK(cudaMemset(d_y, 0, sizeof(double) * L.ndofs));
+
     int n_cells = L.n_cells;
     int nd = L.nd;
     int n_threads = n_cells * nd;
     int n_blocks = (n_threads + 255) / 256;
     int threads_per_block = 256;
 
-    matvec_kernel<<<n_blocks, threads_per_block>>>(L, nullptr, nullptr);
+    matvec_kernel<<<n_blocks, threads_per_block>>>(L, d_x, d_y);
     CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
     CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
+
+    // Copy result back to host
+    std::vector<double> y(L.ndofs);
+    CUDA_CHECK(cudaMemcpy(y.data(), d_y, sizeof(double) * L.ndofs, cudaMemcpyDeviceToHost));
+
+    // Free device memory
+    CUDA_CHECK(cudaFree(const_cast<double*>(d_x)));
+    CUDA_CHECK(cudaFree(d_y));
+
+    return y;
 }
