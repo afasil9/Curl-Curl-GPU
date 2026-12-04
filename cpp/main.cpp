@@ -1140,6 +1140,20 @@ PetscErrorCode hiptmair_apply(PC pc, Vec r, Vec z)
     return PETSC_SUCCESS;
 }
 
+level_gpu build_level_gpu(const level& L, const std::vector<double>& coeffs, const permutation_class& pc)
+{
+    level_gpu lgpu;
+    lgpu.nd = L.elem_dim; // Dofs per cell
+    lgpu.ndofs = L.ndofs; // Global dofs
+    lgpu.coeffs = to_device(coeffs);
+    lgpu.clas = to_device(pc.clas);
+    lgpu.dofmap = to_device(L.dofmap.data_handle(), L.dofmap.size());
+    lgpu.folded = to_device(L.folded);
+    lgpu.bc_mask = to_device(L.bc_mask);
+    lgpu.n_cells = pc.clas.size();
+
+    return lgpu;
+}
 
 
 int main(int argc, char* argv[])
@@ -1166,20 +1180,18 @@ int main(int argc, char* argv[])
         for (int degree = 1; degree <= 3; ++degree)
             levels.push_back(build_level(msh, pc, degree));
             
-        level_gpu lgpu; // Define GPU level data
+        std::vector<level_gpu> levels_gpu;
+        for (const auto& L : levels) {
+            levels_gpu.push_back(build_level_gpu(L, coeffs, pc));
+        };
         
-        lgpu.nd = levels[2].elem_dim; // Dofs per cell
-        lgpu.ndofs = levels[2].ndofs; // Global dofs
-        lgpu.coeffs = to_device(coeffs);
-        lgpu.clas = to_device(pc.clas);
-        lgpu.dofmap = to_device(levels[2].dofmap.data_handle(), levels[2].dofmap.size());
-        lgpu.folded = to_device(levels[2].folded);
-        lgpu.bc_mask = to_device(levels[2].bc_mask);
-        lgpu.n_cells = pc.clas.size();
-
         // Test GPU matvec against CPU matvec
+
+        for (int i = 0; i < levels_gpu.size(); i++)
         {
-            const level& Lf = levels[2];
+            std::cout << "Testing GPU matvec against CPU matvec for level " << i << " (degree " << i + 1 << ")\n";
+            const level_gpu& lgpu = levels_gpu[i];
+            const level& Lf = levels[i];
             std::vector<double> x_test(Lf.ndofs);
             for (std::int32_t g = 0; g < Lf.ndofs; ++g) x_test[g] = std::sin(g);
 
@@ -1482,6 +1494,11 @@ int main(int argc, char* argv[])
         for (Mat& M : P) PetscCall(MatDestroy(&M));
         PetscCall(MatDestroy(&ams.A0));
         PetscCall(MatDestroy(&ams.G0));
+
+        //Clean up GPU memory
+        for (auto& lgpu : levels_gpu) {
+            free_level(lgpu);
+        }
     }
     PetscFinalize();
     return 0;
