@@ -1184,7 +1184,7 @@ int main(int argc, char* argv[])
             for (std::int32_t g = 0; g < Lf.ndofs; ++g) x_test[g] = std::sin(g);
 
             std::vector<double> y_gpu = gpu_matvec(lgpu, x_test);
-            std::vector<double> y_cpu = matvec(x_test, coeffs, pc, Lf.elem_dim, Lf.folded, Lf.dofmap);
+            std::vector<double> y_cpu = matvec_bc(x_test, Lf.bc_mask, coeffs, pc, Lf.elem_dim, Lf.folded, Lf.dofmap);
 
             double y_max = 0.0;
             for (double v : y_cpu) y_max = std::max(y_max, std::abs(v));

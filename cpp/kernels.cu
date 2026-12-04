@@ -45,7 +45,7 @@ __global__ void matvec_kernel(level_gpu L, const double* x, double* y){
         // Skip classes are nd * nd. Skipping rows is rowidx * nd, col is j.
         for (int k = 0; k < 12; ++k){
             for (int j = 0; j < L.nd; ++j){
-                sum += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j] * x[dofs[j]];
+                sum += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j] * (1 - L.bc_mask[dofs[j]]) * x[dofs[j]];
             }
         }
 
@@ -54,6 +54,18 @@ __global__ void matvec_kernel(level_gpu L, const double* x, double* y){
 
     }
 
+}
+
+__global__ void matvec_bc_kernel(level_gpu L, const double* x, double* y){
+    // Thread index
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i < L.ndofs) {
+        // Apply boundary conditions: y[i] = 0 if bc_mask[i] == 1
+        if (L.bc_mask[i] == 1) {
+            y[i] = x[i];
+        }
+    }
 }
 
 const void* device_copy(const void* host, std::size_t bytes)
@@ -85,6 +97,12 @@ std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x)
     int threads_per_block = 256;
 
     matvec_kernel<<<n_blocks, threads_per_block>>>(L, d_x, d_y);
+    CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
+    CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
+
+    int n_threads_bc = L.ndofs;
+    int n_blocks_bc = (n_threads_bc + 255) / 256;
+    matvec_bc_kernel<<<n_blocks_bc, threads_per_block>>>(L, d_x, d_y);
     CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
     CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
 
