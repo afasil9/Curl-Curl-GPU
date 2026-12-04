@@ -77,6 +77,28 @@ const void* device_copy(const void* host, std::size_t bytes)
     return device;
 }
 
+
+void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stream)
+{
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int threads_per_block = 256;
+
+    // y = 0 
+    CUDA_CHECK(cudaMemsetAsync(y, 0, sizeof(double) * L.ndofs, s));
+
+    // matvec
+    int n_threads = L.n_cells * L.nd;
+    int n_blocks = (n_threads + threads_per_block - 1) / threads_per_block;
+    matvec_kernel<<<n_blocks, threads_per_block, 0, s>>>(L, x, y);
+    CUDA_CHECK(cudaGetLastError());
+
+    // Apply boundary conditions
+    int n_threads_bc = L.ndofs;
+    int n_blocks_bc = (n_threads_bc + threads_per_block - 1) / threads_per_block;
+    matvec_bc_kernel<<<n_blocks_bc, threads_per_block, 0, s>>>(L, x, y);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x){
     
     const double* d_x; //GPU copy of the input vector x (x is from the host)
@@ -87,24 +109,11 @@ std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x)
     // Allocate memory for output y
     CUDA_CHECK(cudaMalloc(&d_y, sizeof(double) * L.ndofs));
 
-    // Assign 0s to d_y
-    CUDA_CHECK(cudaMemset(d_y, 0, sizeof(double) * L.ndofs));
+    // All the GPU work (zero y, matvec, boundary rows) on the default stream
+    launch_matvec_bc(L, d_x, d_y, nullptr);
 
-    int n_cells = L.n_cells;
-    int nd = L.nd;
-    int n_threads = n_cells * nd;
-    int n_blocks = (n_threads + 255) / 256;
-    int threads_per_block = 256;
-
-    matvec_kernel<<<n_blocks, threads_per_block>>>(L, d_x, d_y);
-    CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
-    CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
-
-    int n_threads_bc = L.ndofs;
-    int n_blocks_bc = (n_threads_bc + 255) / 256;
-    matvec_bc_kernel<<<n_blocks_bc, threads_per_block>>>(L, d_x, d_y);
-    CUDA_CHECK(cudaGetLastError());       // launch errors (bad config, e.g. 0 blocks)
-    CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran (e.g. illegal address)
+    // Wait for the GPU before reading y; also reports errors raised while the kernels ran
+    CUDA_CHECK(cudaDeviceSynchronize());
 
     // Copy result back to host
     std::vector<double> y(L.ndofs);
