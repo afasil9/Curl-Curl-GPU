@@ -723,27 +723,33 @@ struct operator_data{
     const level* L;
     const std::vector<double>* coeffs;
     const permutation_class* pc;
+    const level_gpu* L_gpu;
 }; 
 
 PetscErrorCode op_mult(Mat A, Vec x, Vec y)
 {
     operator_data* data;
     PetscCall(MatShellGetContext(A, &data));
-    const level* L = data->L;
-    const std::vector<double>* coeffs = data->coeffs;
-    const permutation_class* pc = data->pc;
+    const level_gpu* L_gpu = data->L_gpu;
+
+    PetscBool x_cuda, y_cuda;
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)x, &x_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)y, &y_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCheck(x_cuda && y_cuda, PETSC_COMM_SELF, PETSC_ERR_ARG_WRONG,
+               "op_mult needs CUDA vectors (x is %s, y is %s)",
+               ((PetscObject)x)->type_name, ((PetscObject)y)->type_name);
 
     const PetscScalar* x_array;
-    PetscCall(VecGetArrayRead(x, &x_array));
-    std::vector<double> x_vec(x_array, x_array + L->ndofs);
-    PetscCall(VecRestoreArrayRead(x, &x_array));
-
-    std::vector<double> y_vec = matvec_bc(x_vec, L->bc_mask, *coeffs, *pc, L->elem_dim, L->folded, L->dofmap);
-
+    PetscCall(VecCUDAGetArrayRead(x, &x_array)); // Array points to GPU memory
     PetscScalar* y_array;
-    PetscCall(VecGetArray(y, &y_array));
-    std::copy(y_vec.begin(), y_vec.end(), y_array);
-    PetscCall(VecRestoreArray(y, &y_array));
+    PetscCall(VecCUDAGetArrayWrite(y, &y_array)); // GPU memory; old contents not needed (launcher zeroes y)
+
+    // y = A_bc x entirely on the GPU
+    launch_matvec_bc(*L_gpu, x_array, y_array, nullptr);
+
+    // Restore only after the launch: the pointers must stay valid while the kernels use them
+    PetscCall(VecCUDARestoreArrayWrite(y, &y_array));
+    PetscCall(VecCUDARestoreArrayRead(x, &x_array));
 
     return PETSC_SUCCESS;
 
@@ -773,6 +779,8 @@ struct transfer_data{
     const level* L_high;
     const transfer* T;
     const permutation_class* pc;
+    const level_gpu* L_low_gpu;
+    const level_gpu* L_high_gpu;
 };
 
 // y_high = P x_low (prolongation). PETSc calls this (MATOP_MULT) to move a coarse correction up.
@@ -845,7 +853,9 @@ Vec to_petsc(const std::vector<double>& s)
 {
     Vec v;
     PetscScalar* a;
-    PetscCallAbort(PETSC_COMM_SELF, VecCreateSeq(PETSC_COMM_SELF, s.size(), &v));
+    // CUDA vector: the GPU op_mult needs device data. VecGetArray below still works (PETSc
+    // fills the host copy and moves it to the GPU when a GPU routine asks for it).
+    PetscCallAbort(PETSC_COMM_SELF, VecCreateSeqCUDA(PETSC_COMM_SELF, s.size(), &v));
     PetscCallAbort(PETSC_COMM_SELF, VecGetArray(v, &a));
     std::copy(s.begin(), s.end(), a);
     PetscCallAbort(PETSC_COMM_SELF, VecRestoreArray(v, &a));
@@ -1291,19 +1301,20 @@ int main(int argc, char* argv[])
         std::vector<Mat> A(levels.size());
         for (std::size_t l = 0; l < levels.size(); ++l)
         {
-            op_data[l] = {&levels[l], &coeffs, &pc};
+            op_data[l] = {&levels[l], &coeffs, &pc, &levels_gpu[l]};
             const PetscInt n = levels[l].ndofs;
             // A matrix that stores no values: PETSc calls op_mult / op_diag instead
             PetscCall(MatCreateShell(PETSC_COMM_SELF, n, n, n, n, &op_data[l], &A[l]));
             PetscCall(MatShellSetOperation(A[l], MATOP_MULT, (void (*)(void))op_mult));
             PetscCall(MatShellSetOperation(A[l], MATOP_GET_DIAGONAL, (void (*)(void))op_diag));
+            PetscCall(MatShellSetVecType(A[l], VECCUDA));
         }
 
         std::vector<transfer_data> tr_data(transfers.size());
         std::vector<Mat> P(transfers.size());
         for (std::size_t l = 0; l < transfers.size(); ++l)
         {
-            tr_data[l] = {&levels[l], &levels[l + 1], &transfers[l], &pc};
+            tr_data[l] = {&levels[l], &levels[l + 1], &transfers[l], &pc, &levels_gpu[l], &levels_gpu[l + 1]};
             const PetscInt n_low  = levels[l].ndofs;
             const PetscInt n_high = levels[l + 1].ndofs;
             
