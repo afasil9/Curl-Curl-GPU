@@ -603,7 +603,7 @@ std::vector<double> apply_transfer_transpose(const std::vector<double>& x_high, 
         {
             const std::int32_t g = dofmap_high(c, i);
             if (g < ndofs_high)
-                mult[g] += 1.0;
+                mult[g] += 1.0; // How many cells contain the high-order dof g. This is used to average the contributions from each cell. Shared dofs are counted multiple times.
         }
 
     std::vector<double> x_scaled(ndofs_high);
@@ -781,6 +781,7 @@ struct transfer_data{
     const permutation_class* pc;
     const level_gpu* L_low_gpu;
     const level_gpu* L_high_gpu;
+    const double* interp_folded_gpu;
 };
 
 // y_high = P x_low (prolongation). PETSc calls this (MATOP_MULT) to move a coarse correction up.
@@ -1162,6 +1163,26 @@ level_gpu build_level_gpu(const level& L, const std::vector<double>& coeffs, con
     lgpu.bc_mask = to_device(L.bc_mask);
     lgpu.n_cells = pc.clas.size();
 
+    std::vector<double> inv_mult(L.ndofs, 0.0);
+    // Loop through all cells and their local dofs
+    for (int c = 0; c < pc.clas.size(); ++c)
+    {
+        for (int dof = 0; dof < L.elem_dim; ++dof)
+        {
+        int dof_global;
+        dof_global = L.dofmap(c, dof);
+        inv_mult[dof_global] += 1.0;
+        // printf("Dofmap for cell %d, dof %d: %d\n", c, dof, L.dofmap(c, dof));
+        }
+    }
+
+    for (int i = 0; i < inv_mult.size(); ++i)
+    {
+        if (inv_mult[i] > 0.0)
+            inv_mult[i] = 1.0 / inv_mult[i];
+    }
+    lgpu.inv_mult = to_device(inv_mult);
+
     return lgpu;
 }
 
@@ -1314,7 +1335,8 @@ int main(int argc, char* argv[])
         std::vector<Mat> P(transfers.size());
         for (std::size_t l = 0; l < transfers.size(); ++l)
         {
-            tr_data[l] = {&levels[l], &levels[l + 1], &transfers[l], &pc, &levels_gpu[l], &levels_gpu[l + 1]};
+            tr_data[l] = {&levels[l], &levels[l + 1], &transfers[l], &pc, &levels_gpu[l], &levels_gpu[l + 1], to_device(transfers[l].interp_folded)};
+            
             const PetscInt n_low  = levels[l].ndofs;
             const PetscInt n_high = levels[l + 1].ndofs;
             
@@ -1509,6 +1531,10 @@ int main(int argc, char* argv[])
         //Clean up GPU memory
         for (auto& lgpu : levels_gpu) {
             free_level(lgpu);
+        }
+
+        for (auto& T : tr_data) {
+            free_device(T.interp_folded_gpu);
         }
     }
     PetscFinalize();
