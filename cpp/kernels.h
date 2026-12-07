@@ -11,6 +11,7 @@ struct level_gpu
     const double*       coeffs  = nullptr;  // (n_cells, 12)
     const double*       folded  = nullptr;  // (n_class, 12, nd, nd)
     const double*       bc_mask = nullptr;  // (ndofs)
+    const double*       inv_mult = nullptr;  // (ndofs)
 };
 
 const void* device_copy(const void* host, std::size_t bytes);
@@ -27,3 +28,5 @@ void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stre
 std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x);
 
 void free_level(const level_gpu& L);
+
+void free_device(const void* device_ptr);

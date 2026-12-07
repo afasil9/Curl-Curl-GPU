@@ -105,6 +105,12 @@ void free_level(const level_gpu& L){
     CUDA_CHECK(cudaFree(const_cast<double*>(L.coeffs)));
     CUDA_CHECK(cudaFree(const_cast<double*>(L.folded)));
     CUDA_CHECK(cudaFree(const_cast<double*>(L.bc_mask)));
+    CUDA_CHECK(cudaFree(const_cast<double*>(L.inv_mult)));
+}
+
+void free_device(const void* device_ptr)
+{
+    CUDA_CHECK(cudaFree(const_cast<void*>(device_ptr)));
 }
 
 std::vector<double> gpu_matvec(const level_gpu& L, const std::vector<double>& x){
