@@ -1093,6 +1093,7 @@ struct hiptmair_data{
     const std::vector<double>* coeffs;
     const gradient* G;
     const permutation_class* pc;
+    hiptmair_gpu gpu;
 };
 
 // Hiptmair smoothing
@@ -1133,20 +1134,22 @@ PetscErrorCode hiptmair_apply(PC pc, Vec r, Vec z)
     hiptmair_data* data;
     PetscCall(PCShellGetContext(pc, &data));
 
+    PetscBool r_cuda, z_cuda;
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)r, &r_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)z, &z_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCheck(r_cuda && z_cuda, PETSC_COMM_SELF, PETSC_ERR_ARG_WRONG,
+               "hiptmair_apply needs CUDA vectors (r is %s, z is %s)",
+               ((PetscObject)r)->type_name, ((PetscObject)z)->type_name);
+
     const PetscScalar* r_array;
-    PetscCall(VecGetArrayRead(r, &r_array));
-    // Convert PETSc Vec to std::vector
-    std::vector<double> r_vec(r_array, r_array + data->L->ndofs);
-    PetscCall(VecRestoreArrayRead(r, &r_array));
-
-    // Apply Hiptmair smoothing
-    std::vector<double> z_vec = hiptmair_smooth(r_vec, *data);
-
-    // Convert std::vector back to PETSc Vec
+    PetscCall(VecCUDAGetArrayRead(r, &r_array));
     PetscScalar* z_array;
-    PetscCall(VecGetArray(z, &z_array));
-    std::copy(z_vec.begin(), z_vec.end(), z_array);
-    PetscCall(VecRestoreArray(z, &z_array));
+    PetscCall(VecCUDAGetArrayWrite(z, &z_array));
+
+    launch_hiptmair(data->gpu, r_array, z_array, nullptr);
+
+    PetscCall(VecCUDARestoreArrayWrite(z, &z_array));
+    PetscCall(VecCUDARestoreArrayRead(r, &r_array));
 
     return PETSC_SUCCESS;
 }
@@ -1186,6 +1189,18 @@ level_gpu build_level_gpu(const level& L, const std::vector<double>& coeffs, con
     return lgpu;
 }
 
+level_gpu build_gradient_gpu(const gradient& G, const permutation_class& pc)
+{
+    level_gpu gradient_gpu;
+    gradient_gpu.nd = G.elem_dim; // Dofs per cell
+    gradient_gpu.ndofs = G.ndofs; // Global dofs
+    gradient_gpu.clas = to_device(pc.clas);
+    gradient_gpu.dofmap = to_device(G.dofmap.data_handle(), G.dofmap.size());
+    gradient_gpu.bc_mask = to_device(G.bc_mask);
+    gradient_gpu.n_cells = pc.clas.size();
+
+    return gradient_gpu;
+}
 
 int main(int argc, char* argv[])
 {
@@ -1241,6 +1256,13 @@ int main(int argc, char* argv[])
         std::vector<gradient> gradients;
         for (int degree = 1; degree <= 3; ++degree)
             gradients.push_back(build_gradient(msh, pc, degree));
+
+        std::vector<level_gpu> gradients_gpu;
+        for (const auto& G : gradients)
+        {
+            level_gpu G_gpu = build_gradient_gpu(G, pc);
+            gradients_gpu.push_back(G_gpu);
+        }
 
         // Test: operator and diagonal (with BCs) on every level
         for (std::size_t l = 0; l < levels.size(); ++l)
@@ -1451,6 +1473,16 @@ int main(int argc, char* argv[])
             hip_data[l].G      = &gradients[l];
             hip_data[l].coeffs = &coeffs;
             hip_data[l].pc     = &pc;
+            
+            hip_data[l].gpu.N1_curl = &levels_gpu[l];
+            hip_data[l].gpu.H1 = &gradients_gpu[l];
+            hip_data[l].gpu.D_e_inv = to_device(hip_data[l].D_e_inv);
+            hip_data[l].gpu.D_n_inv = to_device(hip_data[l].D_n_inv);
+            hip_data[l].gpu.omega = hip_data[l].omega;
+            hip_data[l].gpu.w = device_alloc(levels_gpu[l].ndofs);
+            hip_data[l].gpu.t = device_alloc(gradients_gpu[l].ndofs);
+            hip_data[l].gpu.G = to_device(Gr.folded);
+
         }
 
         // Data for the AMS coarse solve: assembled A0, assembled G (P1 -> N1E degree 1), coordinates
@@ -1536,14 +1568,27 @@ int main(int argc, char* argv[])
         for (Mat& M : P) PetscCall(MatDestroy(&M));
         PetscCall(MatDestroy(&ams.A0));
         PetscCall(MatDestroy(&ams.G0));
-
+  
         //Clean up GPU memory
         for (auto& lgpu : levels_gpu) {
             free_level(lgpu);
         }
 
+        for (auto& Ggpu : gradients_gpu) {
+            free_gradient(Ggpu);
+        }
+
         for (auto& T : tr_data) {
             free_device(T.interp_folded_gpu);
+        }
+
+        // N1_curl and H1 point into levels_gpu / gradients_gpu, which are freed above
+        for (auto& H : hip_data) {
+            free_device(H.gpu.G);
+            free_device(H.gpu.D_e_inv);
+            free_device(H.gpu.D_n_inv);
+            free_device(H.gpu.w);
+            free_device(H.gpu.t);
         }
     }
     PetscFinalize();

@@ -136,6 +136,76 @@ __global__ void restriction(const level_gpu L_low, const level_gpu L_high, const
     // Each thread does one row * vector multiplcation
 }
 
+//hiptmair_smooth(r):
+    //step 1: z = ω · D_e⁻¹ · r
+    //step 2: w = r − A z
+    //step 3: t = ω · D_n⁻¹ · Gᵀ w
+    //step 4: z = z + G t
+
+__global__ void scale(double a, const double* x, double* y, const double* d, int n)
+{
+    // For hiptmair smoother, we need to scale:
+    //z  = ω · D_e⁻¹ · r
+    // Thread index
+
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = a * x[i] * d[i];
+    }
+}
+
+__global__ void subtract(const double* x, double* y, int n)
+{
+    // Az is computed in matvec r - w, where w = Az
+
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = x[i] - y[i];
+    }
+}
+
+__global__ void add(const double* x, double* y, int n)
+{
+    // z = z + G t
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = x[i] + y[i];
+    }
+}
+
+
+void launch_hiptmair(const hiptmair_gpu& gpu, const double* r, double* z, void* stream)
+{
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int threads_per_block = 256;
+    const int n_curl = gpu.N1_curl->ndofs;   // size of r, z, w
+    const int n_h1   = gpu.H1->ndofs;        // size of t
+    int n_blocks          = (n_curl + threads_per_block - 1) / threads_per_block;
+    int n_blocks_Lagrange = (n_h1 + threads_per_block - 1) / threads_per_block;
+
+    // Step 1: z = ω · D_e⁻¹ · r
+    scale<<<n_blocks, threads_per_block, 0, s>>>(gpu.omega, r, z, gpu.D_e_inv, n_curl);
+    CUDA_CHECK(cudaGetLastError());
+
+    // Step 2: w = r − A z
+    launch_matvec_bc(*gpu.N1_curl, z, gpu.w, s);
+    subtract<<<n_blocks, threads_per_block, 0, s>>>(r, gpu.w, n_curl);
+    CUDA_CHECK(cudaGetLastError());
+
+    // Step 3: t = ω · D_n⁻¹ · Gᵀ w
+    launch_restriction_kernel(*gpu.H1, *gpu.N1_curl, gpu.w, gpu.t, gpu.G, s);
+    scale<<<n_blocks_Lagrange, threads_per_block, 0, s>>>(gpu.omega, gpu.t, gpu.t, gpu.D_n_inv, n_h1);
+    CUDA_CHECK(cudaGetLastError());
+
+    // Step 4: z = z + G t   (G t goes into w first: the transfer launcher zeroes its output)
+    launch_transfer_kernel(*gpu.H1, *gpu.N1_curl, gpu.t, gpu.w, gpu.G, s);
+    add<<<n_blocks, threads_per_block, 0, s>>>(gpu.w, z, n_curl);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+
+
 void launch_restriction_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_high, double* y_low, const double* interp, void* stream){
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const int threads_per_block = 256;
@@ -155,6 +225,14 @@ const void* device_copy(const void* host, std::size_t bytes)
     CUDA_CHECK(cudaMalloc(&device, bytes));
     // Copy data from host to device
     CUDA_CHECK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+    return device;
+}
+
+double* device_alloc(std::size_t n)
+{
+    // Allocate memory on the device
+    double* device;
+    CUDA_CHECK(cudaMalloc(&device, n *sizeof(double)));
     return device;
 }
 
@@ -200,6 +278,12 @@ void free_level(const level_gpu& L){
     CUDA_CHECK(cudaFree(const_cast<double*>(L.folded)));
     CUDA_CHECK(cudaFree(const_cast<double*>(L.bc_mask)));
     CUDA_CHECK(cudaFree(const_cast<double*>(L.inv_mult)));
+}
+
+void free_gradient(const level_gpu& G){
+    CUDA_CHECK(cudaFree(const_cast<std::int32_t*>(G.dofmap)));
+    CUDA_CHECK(cudaFree(const_cast<std::int32_t*>(G.clas)));
+    CUDA_CHECK(cudaFree(const_cast<double*>(G.bc_mask)));
 }
 
 void free_device(const void* device_ptr)
