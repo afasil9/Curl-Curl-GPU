@@ -68,6 +68,37 @@ __global__ void matvec_bc_kernel(level_gpu L, const double* x, double* y){
     }
 }
 
+__global__ void transfer_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp){
+    // Thread index
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    // Each thread does one row * vector multiplcation
+
+    if (i < L_high.n_cells * L_high.nd) {
+        int cell = i / L_high.nd;
+        int row = i % L_high.nd;
+        int p = L_high.clas[cell];
+
+        const std::int32_t* dofs_high = L_high.dofmap + cell * L_high.nd;
+        const std::int32_t* dofs_low = L_low.dofmap + cell * L_low.nd;
+
+        const double* M = interp + p * L_high.nd * L_low.nd;
+
+        double sum = 0.0;
+        for (int j = 0; j < L_low.nd; ++j) {
+            int g = dofs_low[j];
+            sum += M[row * L_low.nd + j] * (1.0 - L_low.bc_mask[g]) * x_low[g];
+        }
+
+        // Need to scale by inv_mult
+
+        sum *= (1.0 - L_high.bc_mask[dofs_high[row]]) * L_high.inv_mult[dofs_high[row]];
+
+        atomicAdd(&y_high[dofs_high[row]], sum);
+    }
+}
+
+
 const void* device_copy(const void* host, std::size_t bytes)
 {
     void* device;
@@ -96,6 +127,19 @@ void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stre
     int n_threads_bc = L.ndofs;
     int n_blocks_bc = (n_threads_bc + threads_per_block - 1) / threads_per_block;
     matvec_bc_kernel<<<n_blocks_bc, threads_per_block, 0, s>>>(L, x, y);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_transfer_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp, void* stream){
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int threads_per_block = 256;
+
+    CUDA_CHECK(cudaMemsetAsync(y_high, 0, sizeof(double) * L_high.ndofs, s));
+
+    // Transfer data
+    int n_threads = L_high.n_cells * L_high.nd;
+    int n_blocks = (n_threads + threads_per_block - 1) / threads_per_block;
+    transfer_kernel<<<n_blocks, threads_per_block, 0, s>>>(L_low, L_high, x_low, y_high, interp);
     CUDA_CHECK(cudaGetLastError());
 }
 

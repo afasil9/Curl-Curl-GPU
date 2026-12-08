@@ -790,23 +790,23 @@ PetscErrorCode interp_mult(Mat P, Vec x, Vec y)
 {
     transfer_data* data;
     PetscCall(MatShellGetContext(P, &data));
-    const level* Lo = data->L_low;
-    const level* Hi = data->L_high;
+
+    PetscBool x_cuda, y_cuda;
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)x, &x_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCall(PetscObjectTypeCompareAny((PetscObject)y, &y_cuda, VECSEQCUDA, VECMPICUDA, ""));
+    PetscCheck(x_cuda && y_cuda, PETSC_COMM_SELF, PETSC_ERR_ARG_WRONG,
+               "interp_mult needs CUDA vectors (x is %s, y is %s)",
+               ((PetscObject)x)->type_name, ((PetscObject)y)->type_name);
 
     const PetscScalar* x_array;
-    PetscCall(VecGetArrayRead(x, &x_array));
-    std::vector<double> x_vec(x_array, x_array + Lo->ndofs);
-    PetscCall(VecRestoreArrayRead(x, &x_array));
-    for (std::int32_t g = 0; g < Lo->ndofs; ++g) x_vec[g] *= 1.0 - Lo->bc_mask[g];
-
-    std::vector<double> y_vec = apply_transfer(x_vec, data->T->interp_folded, *data->pc,
-                                               Lo->elem_dim, Hi->elem_dim, Lo->dofmap, Hi->dofmap, Hi->ndofs);
-    for (std::int32_t g = 0; g < Hi->ndofs; ++g) y_vec[g] *= 1.0 - Hi->bc_mask[g];
-
+    PetscCall(VecCUDAGetArrayRead(x, &x_array));
     PetscScalar* y_array;
-    PetscCall(VecGetArray(y, &y_array));
-    std::copy(y_vec.begin(), y_vec.end(), y_array);
-    PetscCall(VecRestoreArray(y, &y_array));
+    PetscCall(VecCUDAGetArrayWrite(y, &y_array));
+
+    launch_transfer_kernel(*data->L_low_gpu, *data->L_high_gpu, x_array, y_array, data->interp_folded_gpu, nullptr);
+
+    PetscCall(VecCUDARestoreArrayWrite(y, &y_array));
+    PetscCall(VecCUDARestoreArrayRead(x, &x_array));
 
     return PETSC_SUCCESS;
 }
@@ -1344,6 +1344,7 @@ int main(int argc, char* argv[])
             PetscCall(MatCreateShell(PETSC_COMM_SELF, n_high, n_low, n_high, n_low, &tr_data[l], &P[l]));
             PetscCall(MatShellSetOperation(P[l], MATOP_MULT, (void (*)(void))interp_mult));
             PetscCall(MatShellSetOperation(P[l], MATOP_MULT_TRANSPOSE, (void (*)(void))interp_mult_transpose));
+            PetscCall(MatShellSetVecType(P[l], VECCUDA));
         }
 
         for (std::size_t l = 0; l < levels.size(); ++l)
@@ -1395,9 +1396,9 @@ int main(int argc, char* argv[])
             PetscCall(VecDot(Px, yh, &Px_dot_y));
             PetscCall(VecDot(xl, PTy, &x_dot_PTy));
 
-            // std::cout << "P[" << l << "] (degree " << l + 1 << " -> " << l + 2 << "): MatMult diff = "
-                      // << max_diff(to_std(Px), Px_ref)
-                      // << ", |Px.y - x.PTy| = " << std::abs(Px_dot_y - x_dot_PTy) << "\n";
+            std::cout << "P[" << l << "] (degree " << l + 1 << " -> " << l + 2 << "): MatMult diff = "
+                      << max_diff(to_std(Px), Px_ref)
+                      << ", |Px.y - x.PTy| = " << std::abs(Px_dot_y - x_dot_PTy) << "\n";
 
             PetscCall(VecDestroy(&xl));
             PetscCall(VecDestroy(&yh));
@@ -1414,6 +1415,14 @@ int main(int argc, char* argv[])
         PetscCall(PCSetType(pc_mg, PCMG));
 
         PetscCall(PCMGSetLevels(pc_mg, levels.size(), nullptr));
+
+        // The coarse KSP uses the assembled CPU matrix ams.A0, so PCMG would build plain CPU (seq)
+        // level-0 vectors from it. Give level 0 a CUDA rhs instead (PCMG duplicates x from it),
+        // so the GPU interp_mult receives a CUDA x.
+        Vec b0;
+        PetscCall(VecCreateSeqCUDA(PETSC_COMM_SELF, levels[0].ndofs, &b0));
+        PetscCall(PCMGSetRhs(pc_mg, 0, b0));
+        PetscCall(VecDestroy(&b0));   // PCMG holds its own reference
 
         std::vector<hiptmair_data> hip_data(levels.size());
 
