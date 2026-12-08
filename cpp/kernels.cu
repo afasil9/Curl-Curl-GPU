@@ -99,6 +99,56 @@ __global__ void transfer_kernel(const level_gpu L_low, const level_gpu L_high, c
 }
 
 
+__global__ void restriction(const level_gpu L_low, const level_gpu L_high, const double* x_high, double* y_low, const double* interp){
+    // Thread index
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (i < L_low.n_cells * L_low.nd) {
+        int cell = i / L_low.nd;
+        int col = i % L_low.nd;
+        int p = L_low.clas[cell];
+
+    
+        const std::int32_t* dofs_high = L_high.dofmap + cell * L_high.nd;
+        const std::int32_t* dofs_low = L_low.dofmap + cell * L_low.nd;
+
+        // M is pointer to cell whole matrix for class p. It points to the first entry of the interpolation matrix.
+
+        //            col=0   col=1   ...  col=19
+        //    row 0  [ M[0]    M[1]    ...  M[19]  ]
+        //    row 1  [ M[20]   M[21]   ...  M[39]  ]
+        //    row 2  [ M[40]   M[41]   ...  M[59]  ]
+        
+        // For restriction, we need to multiply column with x.
+
+        const double* M = interp + p * L_high.nd * L_low.nd;
+
+        double sum = 0.0;
+        for (int j = 0; j < L_high.nd; ++j) {
+            int g = dofs_high[j];
+            sum += M[j * L_low.nd + col] * (1.0 - L_high.bc_mask[g]) * L_high.inv_mult[g] * x_high[g];
+        }
+
+        sum *= (1.0 - L_low.bc_mask[dofs_low[col]]);
+
+        atomicAdd(&y_low[dofs_low[col]], sum);
+    }
+    // Each thread does one row * vector multiplcation
+}
+
+void launch_restriction_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_high, double* y_low, const double* interp, void* stream){
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const int threads_per_block = 256;
+
+    CUDA_CHECK(cudaMemsetAsync(y_low, 0, sizeof(double) * L_low.ndofs, s));
+
+    // Transfer data
+    int n_threads = L_low.n_cells * L_low.nd;
+    int n_blocks = (n_threads + threads_per_block - 1) / threads_per_block;
+    restriction<<<n_blocks, threads_per_block, 0, s>>>(L_low, L_high, x_high, y_low, interp);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 const void* device_copy(const void* host, std::size_t bytes)
 {
     void* device;
