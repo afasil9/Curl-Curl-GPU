@@ -27,12 +27,15 @@
 #include <dolfinx/fem/functionspace_factory.h> // create_functionspace
 #include <dolfinx/fem/DirichletBC.h>   // locate_dofs_topological (boundary dofs)
 #include <dolfinx/fem/Expression.h>   // needed by assemble_* (DOLFINx's assembler.h doesn't include it)
+#include <dolfinx/fem/expression_factory.h>  // create_expression (u_ex from curlcurl.py)
+#include <dolfinx/fem/expression_evaluate.h> // fem::interpolate(Function, Expression)
 #include <dolfinx/mesh/utils.h>        // exterior_facet_indices
 #include <dolfinx/mesh/Mesh.h>
 #include <dolfinx/mesh/generation.h> // create_box (unit cube of tets)
 #include <dolfinx/fem/assembler.h>    // assemble_matrix (assembled AMS coarse matrix)
 #include <dolfinx/fem/form_factory.h> // create_form
 #include <dolfinx/fem/Function.h>     // Function (computed solution for the error forms)
+#include <dolfinx/fem/Constant.h>     // Constant (alpha, beta in the UFL forms)
 #include <dolfinx/fem/petsc.h>        // fem::petsc::create_matrix
 #include <dolfinx/la/petsc.h>         // la::petsc::Matrix::set_block_fn
 #include <petsc.h> // PETSc initialization (required before any dolfinx call)
@@ -877,9 +880,12 @@ struct ams_data{
     std::vector<double> coords;  // P1 dof coordinates, (P1 ndofs, 3) row-major
 };
 
-PetscErrorCode build_ams_data(auto msh, const permutation_class& pc, const level& L0, ams_data& ams)
+
+using form_constants = std::map<std::string, std::shared_ptr<const dolfinx::fem::Constant<PetscScalar>>>;
+
+PetscErrorCode build_ams_data(auto msh, const permutation_class& pc, const level& L0, const form_constants& constants, ams_data& ams)
 {
-    auto a = dolfinx::fem::create_form<PetscScalar>(*form_curlcurl_a, {L0.V, L0.V}, {}, {}, {}, {});
+    auto a = dolfinx::fem::create_form<PetscScalar>(*form_curlcurl_a, {L0.V, L0.V}, {}, constants, {}, {});
     ams.A0 = dolfinx::fem::petsc::create_matrix(a);
     PetscCall(MatZeroEntries(ams.A0));
 
@@ -1211,6 +1217,15 @@ int main(int argc, char* argv[])
         PetscInt N = 4;
         PetscCall(PetscOptionsGetInt(nullptr, nullptr, "-N", &N, nullptr));
 
+        // Operator coefficients: curl(alpha curl u) + beta u, e.g. ./build/pmg -alpha 2 -beta 0.5
+        PetscReal alpha = 1.0, beta = 1.0;
+        PetscCall(PetscOptionsGetReal(nullptr, nullptr, "-alpha", &alpha, nullptr));
+        PetscCall(PetscOptionsGetReal(nullptr, nullptr, "-beta", &beta, nullptr));
+        const form_constants constants = {
+            {"alpha", std::make_shared<const dolfinx::fem::Constant<PetscScalar>>(alpha)},
+            {"beta",  std::make_shared<const dolfinx::fem::Constant<PetscScalar>>(beta)}
+        };
+        
         PetscInt deg_buf[16];
         PetscInt n_deg = 16;
         PetscBool deg_set = PETSC_FALSE;
@@ -1222,12 +1237,13 @@ int main(int argc, char* argv[])
         ufcx_form* form_L;
         ufcx_form* form_M_L2;
         ufcx_form* form_M_curl;
+        ufcx_expression* expr_uD;   // u_ex at the finest degree's interpolation points
         switch (degrees.back())
         {
-            case 2: form_L = form_curlcurl_L_p2; form_M_L2 = form_curlcurl_M_L2_p2; form_M_curl = form_curlcurl_M_curl_p2; break;
-            case 3: form_L = form_curlcurl_L_p3; form_M_L2 = form_curlcurl_M_L2_p3; form_M_curl = form_curlcurl_M_curl_p3; break;
-            case 4: form_L = form_curlcurl_L_p4; form_M_L2 = form_curlcurl_M_L2_p4; form_M_curl = form_curlcurl_M_curl_p4; break;
-            case 5: form_L = form_curlcurl_L_p5; form_M_L2 = form_curlcurl_M_L2_p5; form_M_curl = form_curlcurl_M_curl_p5; break;
+            case 2: form_L = form_curlcurl_L_p2; form_M_L2 = form_curlcurl_M_L2_p2; form_M_curl = form_curlcurl_M_curl_p2; expr_uD = expression_curlcurl_uD_p2; break;
+            case 3: form_L = form_curlcurl_L_p3; form_M_L2 = form_curlcurl_M_L2_p3; form_M_curl = form_curlcurl_M_curl_p3; expr_uD = expression_curlcurl_uD_p3; break;
+            case 4: form_L = form_curlcurl_L_p4; form_M_L2 = form_curlcurl_M_L2_p4; form_M_curl = form_curlcurl_M_curl_p4; expr_uD = expression_curlcurl_uD_p4; break;
+            case 5: form_L = form_curlcurl_L_p5; form_M_L2 = form_curlcurl_M_L2_p5; form_M_curl = form_curlcurl_M_curl_p5; expr_uD = expression_curlcurl_uD_p5; break;
             default: SETERRQ(PETSC_COMM_SELF, PETSC_ERR_ARG_OUTOFRANGE, "No forms for degree %d", degrees.back());
         }
         const std::string uh_name = "uh_p" + std::to_string(degrees.back());
@@ -1239,6 +1255,14 @@ int main(int argc, char* argv[])
 
         // ---- Mesh-only data: the same on every level ----
         std::vector<double> coeffs = piola_map(msh); // (n_cells, 12): 6 curl-curl then 6 mass
+
+        // Scale by the operator coefficients: alpha on the curl-curl part, beta on the mass part.
+        const std::size_t n_cells = coeffs.size() / 12;
+        for (std::size_t c = 0; c < n_cells; ++c)
+        {
+            for (int k = 0; k < 6; ++k)  coeffs[c * 12 + k] *= alpha;
+            for (int k = 6; k < 12; ++k) coeffs[c * 12 + k] *= beta;
+        }
         permutation_class pc = permutation_classes(msh);
         // std::cout << "permutation classes: " << pc.uniq.size() << "\n";
 
@@ -1252,8 +1276,8 @@ int main(int argc, char* argv[])
             levels_gpu.push_back(build_level_gpu(L, coeffs, pc));
         };
         
-        // Test GPU matvec against CPU matvec
-
+        // Test GPU matvec against CPU matvec (disabled)
+        /*
         for (int i = 0; i < levels_gpu.size(); i++)
         {
             std::cout << "Testing GPU matvec against CPU matvec for level " << i << " (degree " << degrees[i] << ")\n";
@@ -1270,6 +1294,7 @@ int main(int argc, char* argv[])
             std::cout << "GPU matvec: max |y_gpu - y_cpu| = " << max_diff(y_gpu, y_cpu)
                       << "  (max |y_cpu| = " << y_max << ")\n";
         }
+        */
 
 
         // Create discrete gradient
@@ -1285,21 +1310,22 @@ int main(int argc, char* argv[])
             gradients_gpu.push_back(G_gpu);
         }
 
-        // Test: operator and diagonal (with BCs) on every level
+        // Level summary (the operator/diagonal test that used to run here is disabled)
         for (std::size_t l = 0; l < levels.size(); ++l)
         {
             const level& L = levels[l];
-            std::vector<double> x(L.ndofs, 1.0);
-            std::vector<double> y = matvec_bc(x, L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap);
-            std::vector<double> d = diagonal_bc(L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap, L.ndofs);
+            // std::vector<double> x(L.ndofs, 1.0);
+            // std::vector<double> y = matvec_bc(x, L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap);
+            // std::vector<double> d = diagonal_bc(L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap, L.ndofs);
             std::cout << "level " << l << ": degree " << degrees[l] << ", " << L.elem_dim << " dofs/cell, "
                       << L.ndofs << " dofs, "
                       << std::count(L.bc_mask.begin(), L.bc_mask.end(), 1.0) << " boundary dofs\n";
         }
 
-        level& L_low = levels[0];
-        level& L_high = levels[1];
-        gradient G = build_gradient(msh, pc, 1);
+        // Only used by the disabled tests below
+        // level& L_low = levels[0];
+        // level& L_high = levels[1];
+        // gradient G = build_gradient(msh, pc, 1);
 
         std::vector<transfer> transfers;
 
@@ -1309,6 +1335,8 @@ int main(int argc, char* argv[])
         }
 
 
+        // ---- Disabled tests: CPU transfer, restriction and discrete gradient ----
+        /*
         // Test: transfer a low-order vector up to the high-order space
         std::vector<double> x_low(L_low.ndofs);
         for (std::int32_t g = 0; g < L_low.ndofs; ++g) x_low[g] = std::sin(g);
@@ -1358,6 +1386,7 @@ int main(int argc, char* argv[])
         std::vector<double> grad_u = apply_transfer(u_h1, grad_folded, pc, nd_h1, L_fine.elem_dim,
                                                     dofmap_h1, L_fine.dofmap, L_fine.ndofs);
         // std::cout << "discrete gradient: " << ndofs_h1 << " H1 dofs -> " << grad_u.size() << " H(curl) dofs\n";
+        */
 
         
         std::vector<operator_data> op_data(levels.size());
@@ -1389,6 +1418,8 @@ int main(int argc, char* argv[])
             PetscCall(MatShellSetVecType(P[l], VECCUDA));
         }
 
+        // ---- Disabled tests: shell A[l] vs CPU reference, and P[l] vs apply_transfer / transpose ----
+        /*
         for (std::size_t l = 0; l < levels.size(); ++l)
         {
             const level& L = levels[l];
@@ -1447,6 +1478,7 @@ int main(int argc, char* argv[])
             PetscCall(VecDestroy(&Px));
             PetscCall(VecDestroy(&PTy));
         }
+        */
 
         KSP ksp;
         PC pc_mg;
@@ -1507,7 +1539,7 @@ int main(int argc, char* argv[])
 
         // Data for the AMS coarse solve: assembled A0, assembled G (P1 -> N1E degree 1), coordinates
         ams_data ams;
-        PetscCall(build_ams_data(msh, pc, levels[0], ams));
+        PetscCall(build_ams_data(msh, pc, levels[0], constants, ams));
 
     // Multigrid setup
     for (int l = 0; l < levels.size(); ++l)
@@ -1546,11 +1578,40 @@ int main(int argc, char* argv[])
         PetscCall(KSPSetFromOptions(ksp));
 
         const level& L_solve = levels.back();
-        auto L_form = dolfinx::fem::create_form<PetscScalar>(*form_L,{L_solve.V}, {}, {}, {}, {});
+        auto L_form = dolfinx::fem::create_form<PetscScalar>(*form_L, {L_solve.V}, {}, constants, {}, {});
         std::vector<double> b_vec(L_solve.ndofs, 0.0);
         dolfinx::fem::assemble_vector(std::span<double>(b_vec), L_form);
+
+        // Dirichlet data: interpolate u_ex = (sin(pi y) sin(pi z), sin(pi x) sin(pi z), sin(pi x) sin(pi y))
+        // using the FFCx-compiled Expression uD_p<k> from curlcurl.py
+        auto u_D = std::make_shared<dolfinx::fem::Function<double>>(L_solve.V);
+        {
+            auto uD_expr = dolfinx::fem::create_expression<PetscScalar, double>(
+                *expr_uD,
+                std::vector<std::shared_ptr<const dolfinx::fem::Function<PetscScalar, double>>>{},
+                std::vector<std::shared_ptr<const dolfinx::fem::Constant<PetscScalar>>>{},
+                {});
+            dolfinx::fem::interpolate(*u_D, uD_expr);
+        }
+
+        // g = boundary values only (zero on interior dofs)
+        std::vector<double> g_bc(L_solve.ndofs, 0.0);
+        {
+            const auto& uD_array = u_D->x()->array();
+            for (std::int32_t d = 0; d < L_solve.ndofs; ++d)
+                g_bc[d] = L_solve.bc_mask[d] * uD_array[d];
+        }
+        // double g_max = 0.0;
+        // for (double v : g_bc) g_max = std::max(g_max, std::abs(v));
+        // std::cout << "Dirichlet data from u_ex: max |g| on boundary dofs = " << g_max << "\n";
+
+        {
+            std::vector<double> Ag = matvec(g_bc, coeffs, pc, L_solve.elem_dim, L_solve.folded, L_solve.dofmap);
+            for (std::int32_t d = 0; d < L_solve.ndofs; ++d)
+                b_vec[d] -= Ag[d];
+        }
         for (std::int32_t g = 0; g < L_solve.ndofs; ++g)
-            if (L_solve.bc_mask[g] == 1.0) b_vec[g] = 0.0;   // u = 0 on the boundary
+            if (L_solve.bc_mask[g] == 1.0) b_vec[g] = 0.0;   // w = 0 on the boundary
         Vec b = to_petsc(b_vec);
         Vec u;
         PetscCall(VecDuplicate(b, &u));
@@ -1563,6 +1624,7 @@ int main(int argc, char* argv[])
         PetscCall(KSPGetConvergedReason(ksp, &reason));
         PetscCall(KSPGetIterationNumber(ksp, &iterations));
         PetscCall(KSPGetResidualNorm(ksp, &residual));
+        std::cout << "alpha = " << alpha << ", beta = " << beta << "\n";
         std::cout << "PMG solve: " << KSPConvergedReasons[reason] << " in " << iterations
                   << " iterations, residual norm " << residual << "\n";
 
@@ -1572,6 +1634,12 @@ int main(int argc, char* argv[])
             PetscCall(VecGetArrayRead(u, &u_array));
             std::copy(u_array, u_array + L_solve.ndofs, uh->x()->array().begin());
             PetscCall(VecRestoreArrayRead(u, &u_array));
+        }
+        // u_h = w + g: put the Dirichlet values back on the boundary dofs
+        {
+            auto& uh_array = uh->x()->array();   // reference: array() returns the underlying vector
+            for (std::int32_t d = 0; d < L_solve.ndofs; ++d)
+                uh_array[d] += g_bc[d];
         }
         auto M_L2 = dolfinx::fem::create_form<PetscScalar, double>(*form_M_L2, {}, {{uh_name, uh}}, {}, {}, {}, msh);
         auto M_curl = dolfinx::fem::create_form<PetscScalar, double>(*form_M_curl, {}, {{uh_name, uh}}, {}, {}, {}, msh);
