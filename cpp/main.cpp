@@ -1211,6 +1211,27 @@ int main(int argc, char* argv[])
         PetscInt N = 4;
         PetscCall(PetscOptionsGetInt(nullptr, nullptr, "-N", &N, nullptr));
 
+        PetscInt deg_buf[16];
+        PetscInt n_deg = 16;
+        PetscBool deg_set = PETSC_FALSE;
+        PetscCall(PetscOptionsGetIntArray(nullptr, nullptr, "-degrees", deg_buf, &n_deg, &deg_set));
+        std::vector<int> degrees = {1, 2, 3};
+        if (deg_set)
+            degrees.assign(deg_buf, deg_buf + n_deg);
+
+        ufcx_form* form_L;
+        ufcx_form* form_M_L2;
+        ufcx_form* form_M_curl;
+        switch (degrees.back())
+        {
+            case 2: form_L = form_curlcurl_L_p2; form_M_L2 = form_curlcurl_M_L2_p2; form_M_curl = form_curlcurl_M_curl_p2; break;
+            case 3: form_L = form_curlcurl_L_p3; form_M_L2 = form_curlcurl_M_L2_p3; form_M_curl = form_curlcurl_M_curl_p3; break;
+            case 4: form_L = form_curlcurl_L_p4; form_M_L2 = form_curlcurl_M_L2_p4; form_M_curl = form_curlcurl_M_curl_p4; break;
+            case 5: form_L = form_curlcurl_L_p5; form_M_L2 = form_curlcurl_M_L2_p5; form_M_curl = form_curlcurl_M_curl_p5; break;
+            default: SETERRQ(PETSC_COMM_SELF, PETSC_ERR_ARG_OUTOFRANGE, "No forms for degree %d", degrees.back());
+        }
+        const std::string uh_name = "uh_p" + std::to_string(degrees.back());
+
         auto msh = std::make_shared<dolfinx::mesh::Mesh<double>>(
             dolfinx::mesh::create_box<double>(
                 MPI_COMM_WORLD, {{{0.0, 0.0, 0.0}, {1.0, 1.0, 1.0}}}, {N, N, N},
@@ -1221,9 +1242,9 @@ int main(int argc, char* argv[])
         permutation_class pc = permutation_classes(msh);
         // std::cout << "permutation classes: " << pc.uniq.size() << "\n";
 
-        // ---- Levels: index 0 = degree 1 (coarsest) ... index 2 = degree 3 (finest) ----
+        // ---- Levels: index l has degree degrees[l]; index 0 is the coarsest, levels.back() the finest ----
         std::vector<level> levels;
-        for (int degree = 1; degree <= 3; ++degree)
+        for (int degree : degrees)
             levels.push_back(build_level(msh, pc, degree));
             
         std::vector<level_gpu> levels_gpu;
@@ -1235,7 +1256,7 @@ int main(int argc, char* argv[])
 
         for (int i = 0; i < levels_gpu.size(); i++)
         {
-            std::cout << "Testing GPU matvec against CPU matvec for level " << i << " (degree " << i + 1 << ")\n";
+            std::cout << "Testing GPU matvec against CPU matvec for level " << i << " (degree " << degrees[i] << ")\n";
             const level_gpu& lgpu = levels_gpu[i];
             const level& Lf = levels[i];
             std::vector<double> x_test(Lf.ndofs);
@@ -1254,7 +1275,7 @@ int main(int argc, char* argv[])
         // Create discrete gradient
 
         std::vector<gradient> gradients;
-        for (int degree = 1; degree <= 3; ++degree)
+        for (int degree : degrees)
             gradients.push_back(build_gradient(msh, pc, degree));
 
         std::vector<level_gpu> gradients_gpu;
@@ -1271,7 +1292,7 @@ int main(int argc, char* argv[])
             std::vector<double> x(L.ndofs, 1.0);
             std::vector<double> y = matvec_bc(x, L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap);
             std::vector<double> d = diagonal_bc(L.bc_mask, coeffs, pc, L.elem_dim, L.folded, L.dofmap, L.ndofs);
-            std::cout << "level " << l << ": degree " << l + 1 << ", " << L.elem_dim << " dofs/cell, "
+            std::cout << "level " << l << ": degree " << degrees[l] << ", " << L.elem_dim << " dofs/cell, "
                       << L.ndofs << " dofs, "
                       << std::count(L.bc_mask.begin(), L.bc_mask.end(), 1.0) << " boundary dofs\n";
         }
@@ -1280,7 +1301,6 @@ int main(int argc, char* argv[])
         level& L_high = levels[1];
         gradient G = build_gradient(msh, pc, 1);
 
-        std::vector<int> degrees = {1, 2, 3};
         std::vector<transfer> transfers;
 
         for (int i = 0; i < degrees.size() - 1; i ++){
@@ -1303,17 +1323,17 @@ int main(int argc, char* argv[])
                                                              L_low.dofmap, L_high.dofmap, L_low.ndofs);
         // std::cout << "restriction: " << L_high.ndofs << " high dofs -> " << r_low.size() << " low dofs\n";
 
-        // ---- Discrete gradient: Lagrange P3 -> Nedelec degree 3 (levels[2]) ----
-        const level& L_fine = levels[2];
+        // ---- Discrete gradient: Lagrange Pk -> Nedelec degree k on the finest level ----
+        const level& L_fine = levels.back();
         auto element_curl = basix::create_element<double>(
-            basix::element::family::N1E, basix::cell::type::tetrahedron, 3,
+            basix::element::family::N1E, basix::cell::type::tetrahedron, degrees.back(),
             basix::element::lagrange_variant::legendre, basix::element::dpc_variant::unset, false);
         auto element_h1 = basix::create_element<double>(
-            basix::element::family::P, basix::cell::type::tetrahedron, 3,
+            basix::element::family::P, basix::cell::type::tetrahedron, degrees.back(),
             basix::element::lagrange_variant::gll_warped, basix::element::dpc_variant::unset, false);
-        const int nd_h1 = element_h1.dim(); // 20
+        const int nd_h1 = element_h1.dim();
 
-        // Reference gradient matrix, shape (45, 20)
+        // Reference gradient matrix, shape (L_fine.elem_dim, nd_h1)
         std::vector<double> grad_ref = discrete_gradient_reference(element_h1, element_curl);
 
         // Lagrange side needs no transform (the dofmap handles it), so Ts is the identity
@@ -1418,7 +1438,7 @@ int main(int argc, char* argv[])
             PetscCall(VecDot(Px, yh, &Px_dot_y));
             PetscCall(VecDot(xl, PTy, &x_dot_PTy));
 
-            std::cout << "P[" << l << "] (degree " << l + 1 << " -> " << l + 2 << "): MatMult diff = "
+            std::cout << "P[" << l << "] (degree " << degrees[l] << " -> " << degrees[l + 1] << "): MatMult diff = "
                       << max_diff(to_std(Px), Px_ref)
                       << ", |Px.y - x.PTy| = " << std::abs(Px_dot_y - x_dot_PTy) << "\n";
 
@@ -1432,7 +1452,7 @@ int main(int argc, char* argv[])
         PC pc_mg;
 
         PetscCall(KSPCreate(PETSC_COMM_SELF, &ksp));
-        PetscCall(KSPSetOperators(ksp, A[2], A[2])); // Use the finest level operator
+        PetscCall(KSPSetOperators(ksp, A.back(), A.back())); // Use the finest level operator
         PetscCall(KSPGetPC(ksp, &pc_mg));
         PetscCall(PCSetType(pc_mg, PCMG));
 
@@ -1525,8 +1545,8 @@ int main(int argc, char* argv[])
         PetscCall(KSPSetTolerances(ksp, 1e-8, PETSC_DEFAULT, PETSC_DEFAULT, 500));
         PetscCall(KSPSetFromOptions(ksp));
 
-        const level& L_solve = levels[2];
-        auto L_form = dolfinx::fem::create_form<PetscScalar>(*form_curlcurl_L, {L_solve.V}, {}, {}, {}, {});
+        const level& L_solve = levels.back();
+        auto L_form = dolfinx::fem::create_form<PetscScalar>(*form_L,{L_solve.V}, {}, {}, {}, {});
         std::vector<double> b_vec(L_solve.ndofs, 0.0);
         dolfinx::fem::assemble_vector(std::span<double>(b_vec), L_form);
         for (std::int32_t g = 0; g < L_solve.ndofs; ++g)
@@ -1553,11 +1573,13 @@ int main(int argc, char* argv[])
             std::copy(u_array, u_array + L_solve.ndofs, uh->x()->array().begin());
             PetscCall(VecRestoreArrayRead(u, &u_array));
         }
-        auto M_L2 = dolfinx::fem::create_form<PetscScalar, double>(*form_curlcurl_M_L2, {}, {{"uh", uh}}, {}, {}, {}, msh);
-        auto M_curl = dolfinx::fem::create_form<PetscScalar, double>(*form_curlcurl_M_curl, {}, {{"uh", uh}}, {}, {}, {}, msh);
+        auto M_L2 = dolfinx::fem::create_form<PetscScalar, double>(*form_M_L2, {}, {{uh_name, uh}}, {}, {}, {}, msh);
+        auto M_curl = dolfinx::fem::create_form<PetscScalar, double>(*form_M_curl, {}, {{uh_name, uh}}, {}, {}, {}, msh);
         const double err_L2 = std::sqrt(dolfinx::fem::assemble_scalar(M_L2));
         const double err_curl = std::sqrt(dolfinx::fem::assemble_scalar(M_curl));
-        std::cout << "N = " << N << ", h = " << 1.0 / N << ":  ||u - u_h||_L2 = " << err_L2
+        std::cout << "N = " << N << ", h = " << 1.0 / N << ", degrees =";
+        for (int d : degrees) std::cout << " " << d;
+        std::cout << ":  ||u - u_h||_L2 = " << err_L2
                   << ",  ||curl(u - u_h)||_L2 = " << err_curl << "\n";
 
         PetscCall(VecDestroy(&b));
