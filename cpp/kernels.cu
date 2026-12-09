@@ -68,7 +68,7 @@ __global__ void matvec_bc_kernel(level_gpu L, const double* x, double* y){
     }
 }
 
-__global__ void transfer_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp){
+__global__ void prolongation(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp){
     // Thread index
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     
@@ -198,7 +198,7 @@ void launch_hiptmair(const hiptmair_gpu& gpu, const double* r, double* z, void* 
     CUDA_CHECK(cudaGetLastError());
 
     // Step 4: z = z + G t   (G t goes into w first: the transfer launcher zeroes its output)
-    launch_transfer_kernel(*gpu.H1, *gpu.N1_curl, gpu.t, gpu.w, gpu.G, s);
+    launch_prolongation_kernel(*gpu.H1, *gpu.N1_curl, gpu.t, gpu.w, gpu.G, s);
     add<<<n_blocks, threads_per_block, 0, s>>>(gpu.w, z, n_curl);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -258,7 +258,7 @@ void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stre
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_transfer_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp, void* stream){
+void launch_prolongation_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp, void* stream){
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     const int threads_per_block = 256;
 
@@ -267,7 +267,7 @@ void launch_transfer_kernel(const level_gpu L_low, const level_gpu L_high, const
     // Transfer data
     int n_threads = L_high.n_cells * L_high.nd;
     int n_blocks = (n_threads + threads_per_block - 1) / threads_per_block;
-    transfer_kernel<<<n_blocks, threads_per_block, 0, s>>>(L_low, L_high, x_low, y_high, interp);
+    prolongation<<<n_blocks, threads_per_block, 0, s>>>(L_low, L_high, x_low, y_high, interp);
     CUDA_CHECK(cudaGetLastError());
 }
 

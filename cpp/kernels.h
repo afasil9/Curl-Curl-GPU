@@ -38,7 +38,7 @@ template <typename T>
 const T* to_device(const std::vector<T>& v) { return to_device(v.data(), v.size()); }
 
 void launch_matvec_bc(const level_gpu& L, const double* x, double* y, void* stream);
-void launch_transfer_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp, void* stream);
+void launch_prolongation_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_low, double* y_high, const double* interp, void* stream);
 void launch_restriction_kernel(const level_gpu L_low, const level_gpu L_high, const double* x_high, double* y_low, const double* interp, void* stream);
 void launch_hiptmair(const hiptmair_gpu& gpu, const double* r, double* z, void* stream);
 

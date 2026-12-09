@@ -562,7 +562,7 @@ std::vector<double> fold_interpolation(const std::vector<double>& interp_ref, co
 }
 
 
-std::vector<double> apply_transfer(const std::vector<double>& x_low, const std::vector<double>& interp_folded, const permutation_class& pc, int nd_low, int nd_high, auto dofmap_low, auto dofmap_high, std::int32_t ndofs_high)
+std::vector<double> apply_prolongation(const std::vector<double>& x_low, const std::vector<double>& interp_folded, const permutation_class& pc, int nd_low, int nd_high, auto dofmap_low, auto dofmap_high, std::int32_t ndofs_high)
 {
     const std::size_t n_cells = pc.clas.size();
     std::vector<double> x_high(ndofs_high, 0.0);
@@ -595,7 +595,7 @@ std::vector<double> apply_transfer(const std::vector<double>& x_low, const std::
 }
 
 // Transpoing the x vector 
-std::vector<double> apply_transfer_transpose(const std::vector<double>& x_high, const std::vector<double>& interp_folded, const permutation_class& pc, int nd_low, int nd_high, auto dofmap_low, auto dofmap_high, std::int32_t ndofs_low)
+std::vector<double> apply_restriction(const std::vector<double>& x_high, const std::vector<double>& interp_folded, const permutation_class& pc, int nd_low, int nd_high, auto dofmap_low, auto dofmap_high, std::int32_t ndofs_low)
 {
     const std::size_t n_cells = pc.clas.size();
     const std::int32_t ndofs_high = x_high.size();
@@ -806,7 +806,7 @@ PetscErrorCode interp_mult(Mat P, Vec x, Vec y)
     PetscScalar* y_array;
     PetscCall(VecCUDAGetArrayWrite(y, &y_array));
 
-    launch_transfer_kernel(*data->L_low_gpu, *data->L_high_gpu, x_array, y_array, data->interp_folded_gpu, nullptr);
+    launch_prolongation_kernel(*data->L_low_gpu, *data->L_high_gpu, x_array, y_array, data->interp_folded_gpu, nullptr);
 
     PetscCall(VecCUDARestoreArrayWrite(y, &y_array));
     PetscCall(VecCUDARestoreArrayRead(x, &x_array));
@@ -993,7 +993,7 @@ std::vector<double> apply_G(const std::vector<double>& u_h1, const gradient& Gr,
     for (std::int32_t j = 0; j < Gr.ndofs; ++j)
         u_masked[j] *= 1.0 - Gr.bc_mask[j];
 
-    std::vector<double> g = apply_transfer(u_masked, Gr.folded, pc, Gr.elem_dim, L.elem_dim,
+    std::vector<double> g = apply_prolongation(u_masked, Gr.folded, pc, Gr.elem_dim, L.elem_dim,
                                            Gr.dofmap, L.dofmap, L.ndofs);
 
     for (std::int32_t n = 0; n < L.ndofs; ++n)
@@ -1011,7 +1011,7 @@ std::vector<double> apply_Gt(const std::vector<double>& r_curl, const gradient& 
     for (std::int32_t n = 0; n < L.ndofs; ++n)
         r_masked[n] *= 1.0 - L.bc_mask[n];
 
-    std::vector<double> gt = apply_transfer_transpose(r_masked, Gr.folded, pc, Gr.elem_dim, L.elem_dim,
+    std::vector<double> gt = apply_restriction(r_masked, Gr.folded, pc, Gr.elem_dim, L.elem_dim,
                                                         Gr.dofmap, L.dofmap, Gr.ndofs);
 
     for (std::int32_t j = 0; j < Gr.ndofs; ++j)
@@ -1340,14 +1340,14 @@ int main(int argc, char* argv[])
         // Test: transfer a low-order vector up to the high-order space
         std::vector<double> x_low(L_low.ndofs);
         for (std::int32_t g = 0; g < L_low.ndofs; ++g) x_low[g] = std::sin(g);
-        std::vector<double> x_high = apply_transfer(x_low, transfers[0].interp_folded, pc, L_low.elem_dim, L_high.elem_dim,
+        std::vector<double> x_high = apply_prolongation(x_low, transfers[0].interp_folded, pc, L_low.elem_dim, L_high.elem_dim,
                                                     L_low.dofmap, L_high.dofmap, L_high.ndofs);
         // std::cout << "transfer: " << L_low.ndofs << " low dofs -> " << x_high.size() << " high dofs\n";
 
         // Test: restrict a high-order vector down to the low-order space
         std::vector<double> r_high(L_high.ndofs);
         for (std::int32_t g = 0; g < L_high.ndofs; ++g) r_high[g] = std::cos(g);
-        std::vector<double> r_low = apply_transfer_transpose(r_high, transfers[0].interp_folded, pc, L_low.elem_dim, L_high.elem_dim,
+        std::vector<double> r_low = apply_restriction(r_high, transfers[0].interp_folded, pc, L_low.elem_dim, L_high.elem_dim,
                                                              L_low.dofmap, L_high.dofmap, L_low.ndofs);
         // std::cout << "restriction: " << L_high.ndofs << " high dofs -> " << r_low.size() << " low dofs\n";
 
@@ -1383,7 +1383,7 @@ int main(int argc, char* argv[])
         // Test: gradient of an H1 vector
         std::vector<double> u_h1(ndofs_h1);
         for (std::int32_t g = 0; g < ndofs_h1; ++g) u_h1[g] = std::sin(g);
-        std::vector<double> grad_u = apply_transfer(u_h1, grad_folded, pc, nd_h1, L_fine.elem_dim,
+        std::vector<double> grad_u = apply_prolongation(u_h1, grad_folded, pc, nd_h1, L_fine.elem_dim,
                                                     dofmap_h1, L_fine.dofmap, L_fine.ndofs);
         // std::cout << "discrete gradient: " << ndofs_h1 << " H1 dofs -> " << grad_u.size() << " H(curl) dofs\n";
         */
@@ -1418,7 +1418,7 @@ int main(int argc, char* argv[])
             PetscCall(MatShellSetVecType(P[l], VECCUDA));
         }
 
-        // ---- Disabled tests: shell A[l] vs CPU reference, and P[l] vs apply_transfer / transpose ----
+        // ---- Disabled tests: shell A[l] vs CPU reference, and P[l] vs apply_prolongation / transpose ----
         /*
         for (std::size_t l = 0; l < levels.size(); ++l)
         {
@@ -1442,7 +1442,7 @@ int main(int argc, char* argv[])
             PetscCall(VecDestroy(&dv));
         }
 
-        // ---- Test: each P[l] must match apply_transfer, and MatMultTranspose must be its exact transpose ----
+        // ---- Test: each P[l] must match apply_prolongation, and MatMultTranspose must be its exact transpose ----
         for (std::size_t l = 0; l < transfers.size(); ++l)
         {
             const level& Lo = levels[l];
@@ -1457,10 +1457,10 @@ int main(int argc, char* argv[])
             PetscCall(MatMult(P[l], xl, Px));
             PetscCall(MatMultTranspose(P[l], yh, PTy));
 
-            // Reference: apply_transfer with the same boundary masking as interp_mult
+            // Reference: apply_prolongation with the same boundary masking as interp_mult
             std::vector<double> xm = xs;
             for (std::int32_t g = 0; g < Lo.ndofs; ++g) xm[g] *= 1.0 - Lo.bc_mask[g];
-            std::vector<double> Px_ref = apply_transfer(xm, transfers[l].interp_folded, pc, Lo.elem_dim, Hi.elem_dim,
+            std::vector<double> Px_ref = apply_prolongation(xm, transfers[l].interp_folded, pc, Lo.elem_dim, Hi.elem_dim,
                                                         Lo.dofmap, Hi.dofmap, Hi.ndofs);
             for (std::int32_t g = 0; g < Hi.ndofs; ++g) Px_ref[g] *= 1.0 - Hi.bc_mask[g];
 
