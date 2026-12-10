@@ -176,6 +176,9 @@ class TransferOperator:
         self.dofmap_dst = cp.asarray(dofmap_dst)
         self.scale = cp.asarray(scale)
 
+        self.interior_src = cp.asarray(1.0 - boundary_dof_mask(V_src)[:self.n_src]) #0 in array give bdofs
+        self.interior_dst = cp.asarray(1.0 - boundary_dof_mask(V_dst)[:self.n_dst])
+
     def prolong(self, x):
 
         x = cp.asarray(x)
@@ -187,7 +190,7 @@ class TransferOperator:
         
         # Only keep the owned dofs, not the ghosts
         y_scat = y[:self.n_dst] / self.scale
-        return y_scat
+        return y_scat * self.interior_dst
 
 
     def restrict(self, x):
@@ -201,7 +204,7 @@ class TransferOperator:
         y = cp.bincount(self.dofmap_src.ravel(), weights=y_cell.ravel(), minlength=self.n_src)
 
         y_scat = y[:self.n_src]
-        return y_scat
+        return y_scat * self.interior_src
 
 
 def apply_transfer(x, V_src, V_dst, B_folded, clas):
@@ -267,14 +270,18 @@ class CurlCurlMatFree:
         self.dofs_in_class = [cp.asarray(d) for d in self.dofs_in_class]
         self.coef_in_class = [cp.asarray(c) for c in self.coef_in_class]
 
+        self.boundary = cp.asarray(boundary_dof_mask(V)[:self.ndofs])
+        self.interior = 1.0 - self.boundary
+
 
     def matvec(self, x):
         """y = A x, without ever forming A (or even A_cell)."""
         x = cp.asarray(x)
+        x_in = self.interior * x
         y = cp.zeros(self.ndofs)
         for k in range(self.n_classes):
             dofs = self.dofs_in_class[k]
-            x_local = x[dofs]
+            x_local = x_in[dofs]
 
             folded_x = cp.einsum("kab,cb->cka", self.folded_ref[k], x_local,
                                  optimize=True)
@@ -283,8 +290,9 @@ class CurlCurlMatFree:
 
             y += cp.bincount(dofs.ravel(), weights=y_local.ravel(),
                              minlength=self.ndofs)
-        return y
-
+        # zero boundary rows, then identity on boundary rows
+        return self.interior * y + self.boundary * x
+    
     def diagonal(self):
         d = cp.zeros(self.ndofs)
         for k in range(self.n_classes):
@@ -293,48 +301,8 @@ class CurlCurlMatFree:
                                 self.diag_ref[k], optimize=True)
             d += cp.bincount(dofs.ravel(), weights=d_local.ravel(),
                              minlength=self.ndofs)
-        return d
-
-
-
-# building level 1 of pmg:
-
-if __name__ == "__main__":
-    n = 8
-    degree_ladder = [1, 2, 3]
-    msh = mesh.create_unit_cube(MPI.COMM_WORLD, n, n, n)
-    cell_coef = piola_map(msh)
-
-    clas, uperms = permutation_classes(msh)
-
-    p = 1
-    # building levels
-    e1 = basix.create_element(ElementFamily.N1E, CellType.tetrahedron, p,
-                              lagrange_variant=LagrangeVariant.legendre)
-
-    V1 = fem.functionspace(msh, basix.ufl.wrap_element(e1))
-    dofmap1 = V1.dofmap.list
-    print("dofs per cell:", dofmap1.shape[1])                # 6, one per edge
-    print("total dofs:", V1.dofmap.index_map.size_local)     # 4184, the number of edges
-
-    refs1 = curlcurl_reference_matrix(e1, quadrature_degree=2 * p + 2)
-    print("refs:", refs1.shape)      
-
-    T1  = dense_transform(V1, "T",  uperms)
-    Tt1 = dense_transform(V1, "Tt", uperms)
-    print("T:", T1.shape)
-
-    folded_ref1 = np.einsum("pai,kij,pjb->pkab", T1, refs1, Tt1, optimize=True)
-    print("folded_ref:", folded_ref1.shape)                   
-
-    A1 = CurlCurlMatFree(V1, folded_ref1, cell_coef, clas, dofmap1)
-    inv_diag1 = 1.0 / A1.diagonal()
-
-    u, v = ufl.TrialFunction(V1), ufl.TestFunction(V1)
-    a1 = form((ufl.inner(ufl.curl(u), ufl.curl(v)) + ufl.inner(u, v)) * ufl.dx)
-    A1_ref = assemble_matrix(a1)
-    A1_ref.scatter_reverse()
-    A1_sp = A1_ref.to_scipy()
+        # interior diagonal as before, 1 on boundary (identity rows)
+        return self.interior * d + self.boundary
 
 def rel(a, b):
     if isinstance(a, np.ndarray):
@@ -345,20 +313,48 @@ def rel(a, b):
 
 
 if __name__ == "__main__":
+    n = 16
+    msh = mesh.create_unit_cube(MPI.COMM_WORLD, n, n, n)
+    cell_coef = piola_map(msh)
+    clas, uperms = permutation_classes(msh)
+
+    def create_nedelec_elem(p):
+        return basix.create_element(ElementFamily.N1E, CellType.tetrahedron, p,
+                                    lagrange_variant=LagrangeVariant.legendre)
+
+    p = 1
+    elem1 = create_nedelec_elem(p)
+    V1 = fem.functionspace(msh, basix.ufl.wrap_element(elem1))
+
+    refs1 = curlcurl_reference_matrix(elem1, quadrature_degree=2 * p + 2)
+    T1 = dense_transform(V1, "T", uperms)
+    Tt1 = dense_transform(V1, "Tt", uperms)
+    folded_ref1 = np.einsum("pai,kij,pjb->pkab", T1, refs1, Tt1, optimize=True)
+
+    A1 = CurlCurlMatFree(V1, folded_ref1, cell_coef, clas, V1.dofmap.list)
+
+    u, v = ufl.TrialFunction(V1), ufl.TestFunction(V1)
+    a1 = form((ufl.inner(ufl.curl(u), ufl.curl(v)) + ufl.inner(u, v)) * ufl.dx)
+
+    tdim = msh.topology.dim
+    msh.topology.create_connectivity(tdim - 1, tdim)
+    bfacets = mesh.exterior_facet_indices(msh.topology)
+    bc1 = fem.dirichletbc(fem.Function(V1), fem.locate_dofs_topological(V1, tdim - 1, bfacets))
+
+    A1_assem = assemble_matrix(a1, bcs=[bc1])
+    A1_assem.scatter_reverse()
+    A1_sp = A1_assem.to_scipy()
+
     x = np.random.default_rng(0).standard_normal(A1.ndofs)
-    print("matvec:  ", rel(A1.matvec(x).get(), A1_sp @ x))
-    print("diagonal:", rel(A1.diagonal().get(), A1_sp.diagonal()))
+    print("matvec:  ", rel(A1.matvec(x), A1_sp @ x))
+    print("diagonal:", rel(A1.diagonal(), A1_sp.diagonal()))
 
-    e2 = basix.create_element(ElementFamily.N1E, CellType.tetrahedron, 2,
-                              lagrange_variant=LagrangeVariant.legendre)
-    V2 = fem.functionspace(msh, basix.ufl.wrap_element(e2))
-
+    elem2 = create_nedelec_elem(2)
+    V2 = fem.functionspace(msh, basix.ufl.wrap_element(elem2))
     u1 = fem.Function(V1)
     u1.x.array[:] = x
     u2 = fem.Function(V2)
     u2.interpolate(u1)
-    u2.x.scatter_forward()
 
-    P12 = TransferOperator(V1, V2, e1, e2, uperms)
-    print("prolong from degree 1 to degree 2:", rel(P12.prolong(x), u2.x.array))
-
+    P12 = TransferOperator(V1, V2, elem1, elem2, uperms)
+    print("prolong: ", rel(P12.prolong(x), u2.x.array * P12.interior_dst.get()))
