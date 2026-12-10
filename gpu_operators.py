@@ -152,6 +152,57 @@ def boundary_dof_mask(V):
     mask[bdofs] = 1
     return mask
 
+class TransferOperator:
+    def __init__(self, V_src, V_dst, element_src, element_dst, uperms):
+        self.V_src = V_src
+        self.V_dst = V_dst
+        self.element_src = element_src
+        self.element_dst = element_dst
+        self.uperms = uperms
+        self.clas, _ = permutation_classes(V_src.mesh)
+        self.B_folded = fold_interpolation(V_src, V_dst, element_src, element_dst, uperms)
+        self.n_src = V_src.dofmap.index_map.size_local
+        self.n_dst = V_dst.dofmap.index_map.size_local
+        dofmap_src = V_src.dofmap.list           # (n_cells, dofs per cell in V_src)
+        dofmap_dst = V_dst.dofmap.list           # (n_cells, dofs per cell in V_dst)
+
+        # Need to identify the cells that share a dof. Flatten the dofmap, identify the the uniq
+        flat_dof = dofmap_dst.ravel()
+        scale = np.bincount(flat_dof,minlength=self.n_dst)[:self.n_dst]
+
+        self.B_folded = cp.asarray(self.B_folded)
+        self.clas = cp.asarray(self.clas)
+        self.dofmap_src = cp.asarray(dofmap_src)
+        self.dofmap_dst = cp.asarray(dofmap_dst)
+        self.scale = cp.asarray(scale)
+
+    def prolong(self, x):
+
+        x = cp.asarray(x)
+        y_cell = cp.einsum("ijk,ik->ij", self.B_folded[self.clas], x[self.dofmap_src], optimize=True)
+        # y_cell shape is (ncells, dofs per cell in V_dst), and its local.
+        
+        # Scatter add
+        y = cp.bincount(self.dofmap_dst.ravel(), weights=y_cell.ravel(), minlength=self.n_dst)
+        
+        # Only keep the owned dofs, not the ghosts
+        y_scat = y[:self.n_dst] / self.scale
+        return y_scat
+
+
+    def restrict(self, x):
+
+        x = cp.asarray(x)
+        xs = x / self.scale
+
+        y_cell = cp.einsum("ijk,ij->ik", self.B_folded[self.clas], xs[self.dofmap_dst], optimize=True)
+
+        # Scatter add
+        y = cp.bincount(self.dofmap_src.ravel(), weights=y_cell.ravel(), minlength=self.n_src)
+
+        y_scat = y[:self.n_src]
+        return y_scat
+
 
 def apply_transfer(x, V_src, V_dst, B_folded, clas):
     """Calculate y = B @ x without explicitly constructing B."""
@@ -191,7 +242,6 @@ def apply_transfer_transpose(x, V_src, V_dst, B_folded, clas):
     return y
 
 
-#%%
 class CurlCurlMatFree:
     """Matrix free operator for curl-curl + mass. This is a linear operator that can be used with Krylov solvers."""
 
@@ -280,7 +330,6 @@ if __name__ == "__main__":
     A1 = CurlCurlMatFree(V1, folded_ref1, cell_coef, clas, dofmap1)
     inv_diag1 = 1.0 / A1.diagonal()
 
-
     u, v = ufl.TrialFunction(V1), ufl.TestFunction(V1)
     a1 = form((ufl.inner(ufl.curl(u), ufl.curl(v)) + ufl.inner(u, v)) * ufl.dx)
     A1_ref = assemble_matrix(a1)
@@ -288,10 +337,28 @@ if __name__ == "__main__":
     A1_sp = A1_ref.to_scipy()
 
 def rel(a, b):
+    if isinstance(a, np.ndarray):
+        a = cp.asarray(a)
+    if isinstance(b, np.ndarray):
+        b = cp.asarray(b)
     return np.linalg.norm(a - b) / np.linalg.norm(b)
+
 
 if __name__ == "__main__":
     x = np.random.default_rng(0).standard_normal(A1.ndofs)
-    print("matvec:  ", rel(A1.matvec(x).get(), A1_sp @ x))        # ~1e-15
-    print("diagonal:", rel(A1.diagonal().get(), A1_sp.diagonal()))  # ~1e-15
+    print("matvec:  ", rel(A1.matvec(x).get(), A1_sp @ x))
+    print("diagonal:", rel(A1.diagonal().get(), A1_sp.diagonal()))
+
+    e2 = basix.create_element(ElementFamily.N1E, CellType.tetrahedron, 2,
+                              lagrange_variant=LagrangeVariant.legendre)
+    V2 = fem.functionspace(msh, basix.ufl.wrap_element(e2))
+
+    u1 = fem.Function(V1)
+    u1.x.array[:] = x
+    u2 = fem.Function(V2)
+    u2.interpolate(u1)
+    u2.x.scatter_forward()
+
+    P12 = TransferOperator(V1, V2, e1, e2, uperms)
+    print("prolong from degree 1 to degree 2:", rel(P12.prolong(x), u2.x.array))
 
