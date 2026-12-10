@@ -182,7 +182,8 @@ class TransferOperator:
     def prolong(self, x):
 
         x = cp.asarray(x)
-        y_cell = cp.einsum("ijk,ik->ij", self.B_folded[self.clas], x[self.dofmap_src], optimize=True)
+        xin = self.interior_src * x
+        y_cell = cp.einsum("ijk,ik->ij", self.B_folded[self.clas], xin[self.dofmap_src], optimize=True)
         # y_cell shape is (ncells, dofs per cell in V_dst), and its local.
         
         # Scatter add
@@ -196,7 +197,8 @@ class TransferOperator:
     def restrict(self, x):
 
         x = cp.asarray(x)
-        xs = x / self.scale
+        xin = self.interior_dst * x
+        xs = xin / self.scale
 
         y_cell = cp.einsum("ijk,ij->ik", self.B_folded[self.clas], xs[self.dofmap_dst], optimize=True)
 
