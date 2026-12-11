@@ -50,7 +50,7 @@ __global__ void matvec_kernel(level_gpu L, const double* x, double* y){
             const double xj = (1 - L.bc_mask[dofj]) * x[dofj];
             double a = 0.0;
             for (int k = 0; k < 12; ++k){
-                a += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j];
+                a += coeffs[k] * folded[k * L.nd * L.nd + j * L.nd + dof];
             }
             sum += a * xj;
         }
