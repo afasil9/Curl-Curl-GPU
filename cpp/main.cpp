@@ -939,6 +939,9 @@ PetscErrorCode build_ams_data(auto msh, const permutation_class& pc, const level
     PetscCall(MatAssemblyBegin(ams.G0, MAT_FINAL_ASSEMBLY));
     PetscCall(MatAssemblyEnd(ams.G0, MAT_FINAL_ASSEMBLY));
 
+    PetscCall(MatConvert(ams.A0, MATSEQAIJCUSPARSE, MAT_INPLACE_MATRIX, &ams.A0));
+    PetscCall(MatConvert(ams.G0, MATSEQAIJCUSPARSE, MAT_INPLACE_MATRIX, &ams.G0));
+
     return PETSC_SUCCESS;
 }
 
@@ -1025,7 +1028,7 @@ PetscErrorCode setup_ams_coarse(KSP coarse, ams_data& ams)
     PC coarse_pc;
     PetscCall(KSPSetOperators(coarse, ams.A0, ams.A0));
     PetscCall(KSPSetType(coarse, KSPCG));
-    PetscCall(KSPSetTolerances(coarse, 1e-10, PETSC_DEFAULT, PETSC_DEFAULT, 100));
+    PetscCall(KSPSetTolerances(coarse, 1e-8, PETSC_DEFAULT, PETSC_DEFAULT, 100));
 
     PetscCall(KSPGetPC(coarse, &coarse_pc));
     PetscCall(PCSetType(coarse_pc, PCHYPRE));
