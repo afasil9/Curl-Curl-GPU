@@ -1027,8 +1027,8 @@ PetscErrorCode setup_ams_coarse(KSP coarse, ams_data& ams)
 {
     PC coarse_pc;
     PetscCall(KSPSetOperators(coarse, ams.A0, ams.A0));
-    PetscCall(KSPSetType(coarse, KSPCG));
-    PetscCall(KSPSetTolerances(coarse, 1e-8, PETSC_DEFAULT, PETSC_DEFAULT, 100));
+    PetscCall(KSPSetType(coarse, KSPPREONLY));
+    // PetscCall(KSPSetTolerances(coarse, 1e-8, PETSC_DEFAULT, PETSC_DEFAULT, 100));
 
     PetscCall(KSPGetPC(coarse, &coarse_pc));
     PetscCall(PCSetType(coarse_pc, PCHYPRE));
@@ -1564,6 +1564,10 @@ int main(int argc, char* argv[])
                 PetscCall(KSPSetType(smoother, KSPCHEBYSHEV));
                 PetscCall(KSPChebyshevEstEigSet(smoother, PETSC_DETERMINE, PETSC_DETERMINE,
                                                 PETSC_DETERMINE, PETSC_DETERMINE));
+
+                KSP est;
+                PetscCall(KSPChebyshevEstEigGetKSP(smoother, &est));
+                PetscCall(KSPSetTolerances(est, PETSC_DEFAULT, PETSC_DEFAULT, PETSC_DEFAULT, 30));
 
                 PetscCall(PCSetType(smoother_pc, PCSHELL));
                 PetscCall(PCShellSetContext(smoother_pc, &hip_data[l]));
