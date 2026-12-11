@@ -43,10 +43,16 @@ __global__ void matvec_kernel(level_gpu L, const double* x, double* y){
 
         // Coeffs[k] * Tp R[k] Tp^t
         // Skip classes are nd * nd. Skipping rows is rowidx * nd, col is j.
-        for (int k = 0; k < 12; ++k){
-            for (int j = 0; j < L.nd; ++j){
-                sum += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j] * (1 - L.bc_mask[dofs[j]]) * x[dofs[j]];
+        #pragma unroll 4
+
+        for (int j = 0; j < L.nd; ++j){
+            const int dofj = dofs[j];
+            const double xj = (1 - L.bc_mask[dofj]) * x[dofj];
+            double a = 0.0;
+            for (int k = 0; k < 12; ++k){
+                a += coeffs[k] * folded[k * L.nd * L.nd + dof * L.nd + j];
             }
+            sum += a * xj;
         }
 
         // Sum calculates locally so we need to map it gloablly.
